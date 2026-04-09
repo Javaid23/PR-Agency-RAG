@@ -1,0 +1,339 @@
+Good feedback from that review. Let me now give you the **upgraded final prompt** incorporating all those improvements, ready to paste directly into Claude Code.
+
+---
+
+## Upgraded Claude Code Prompt
+
+```
+You are a senior full-stack engineer. Build a complete RAG-based web application for a PR Agency that lets clients find the best-fit media/influencer profiles through a conversational chatbot.
+
+---
+
+## PROJECT OVERVIEW
+
+A PR agency has a database of profiles (journalists, influencers, media contacts). A client visits the chatbot, describes what they need (e.g., "I need a sports journalist in Karachi"), and the system fetches the top 5 most relevant profiles using vector similarity search + tag-based re-ranking, then presents their summaries, profile links, and a "why this matches" explanation — all in a conversational format.
+
+---
+
+## TECH STACK
+
+- **Frontend**: Next.js 14 (App Router) + Tailwind CSS
+- **Backend**: FastAPI (Python)
+- **Database**: PostgreSQL with pgvector extension
+- **Embeddings**: OpenAI `text-embedding-3-small`
+- **LLM**: OpenAI `gpt-4o`
+- **ORM**: SQLAlchemy (async)
+- **Package manager**: pip + npm
+
+---
+
+## DATABASE SCHEMA
+
+Table name: `profiles`
+
+| Column        | Type           | Notes                                        |
+|---------------|----------------|----------------------------------------------|
+| id            | UUID (PK)      | auto-generated                               |
+| name          | TEXT           | Full name                                    |
+| email         | TEXT           | Contact email                                |
+| profile_link  | TEXT           | LinkedIn or dummy profile URL                |
+| summary       | TEXT           | Bio / description                            |
+| tags          | TEXT[]         | e.g. ["sports", "cricket", "karachi"]        |
+| past_clients  | TEXT[]         | e.g. ["Nike", "PSL", "ARY Sports"]          |
+| embedding     | VECTOR(1536)   | Embedding of combined text (see below)       |
+| created_at    | TIMESTAMP      | default now()                                |
+
+---
+
+## SEED DATA
+
+Insert at least 10 realistic dummy profiles covering:
+- Sports (cricket, football, athletics)
+- Tech & startups
+- Fashion & lifestyle
+- Politics & current affairs
+- Entertainment & Bollywood
+- Food & travel
+- Finance & business
+
+Each profile must have:
+- Realistic Pakistani name
+- Dummy email (e.g., name@gmail.com)
+- Dummy LinkedIn URL: `https://linkedin.com/in/firstname-lastname`
+- 3-5 sentence summary
+- 3-6 relevant tags including niche + city where appropriate
+- 2-3 past client/brand names
+
+---
+
+## EMBEDDING STRATEGY
+
+When a profile is created or updated, generate the embedding from this combined text:
+
+```
+"{name}. {summary}. Tags: {', '.join(tags)}. Past clients: {', '.join(past_clients)}"
+```
+
+Store in the `embedding` column using pgvector.
+
+---
+
+## QUERY UNDERSTANDING LAYER (run BEFORE embedding)
+
+Before embedding the user's message, call GPT-4o to extract structured intent:
+
+```python
+INTENT_PROMPT = """
+Extract structured intent from this PR agency query.
+Return ONLY a JSON object with these fields:
+{
+  "domain": "main niche e.g. sports, tech, fashion or null",
+  "role": "journalist, influencer, blogger etc or null",
+  "location": "city/country or null",
+  "keywords": ["list", "of", "key", "terms"]
+}
+"""
+```
+
+Use the extracted `domain`, `role`, `location` fields to:
+1. Still embed the original query for vector search
+2. Apply tag-boost re-ranking after retrieval (see below)
+
+---
+
+## BACKEND — RAG PIPELINE
+
+### Step 1: Extract intent (GPT-4o call, JSON response)
+### Step 2: Embed the user's original message
+### Step 3: Vector search — retrieve top 10 candidates:
+```sql
+SELECT *, 1 - (embedding <=> $query_vec) AS similarity
+FROM profiles
+ORDER BY embedding <=> $query_vec
+LIMIT 10;
+```
+
+### Step 4: Similarity threshold filter
+```python
+SIMILARITY_THRESHOLD = 0.35
+candidates = [p for p in results if p.similarity >= SIMILARITY_THRESHOLD]
+if not candidates:
+    return [], "no_match"
+```
+
+### Step 5: Re-rank with tag boost
+```python
+def rerank(profiles, intent):
+    for p in profiles:
+        boost = 0
+        profile_tags = [t.lower() for t in p.tags]
+        if intent.get("domain") and intent["domain"].lower() in profile_tags:
+            boost += 0.15
+        if intent.get("location") and intent["location"].lower() in profile_tags:
+            boost += 0.10
+        if intent.get("role") and intent["role"].lower() in profile_tags:
+            boost += 0.10
+        p.final_score = p.similarity + boost
+    return sorted(profiles, key=lambda x: x.final_score, reverse=True)[:5]
+```
+
+### Step 6: Pass top 5 to LLM with system prompt (see below)
+
+---
+
+## SYSTEM PROMPT FOR LLM
+
+```
+You are a helpful PR agency assistant. A client is looking for media or influencer profiles that match their needs.
+
+Based on their query, here are the top matching profiles retrieved from our database:
+
+{formatted_profiles}
+
+Each profile entry includes: Name, Email, Profile Link, Summary, Tags, Past Clients, and a Similarity Score.
+
+Your instructions:
+1. Greet the client warmly if this is the start of the conversation.
+2. Present each matching profile clearly with:
+   - Their name and a clickable profile link
+   - A short "Why this matches" explanation (1-2 sentences) tied to the client's specific query
+   - Relevant past clients listed as "Notable Experience" — only include if genuinely relevant to the query, max 2-3
+   - Their tags as areas of expertise
+3. Rank them from best to worst match — label the top result clearly as the best match.
+4. If the client asks follow-up questions about a specific profile, use only the data provided above to answer.
+5. If no profiles were retrieved, say clearly: "I couldn't find a strong match for that query. Could you describe what you're looking for in more detail? For example, the niche, city, or type of media coverage you need."
+6. NEVER fabricate names, emails, links, summaries, or any profile data not in the list above.
+7. If information about something is not in the provided profiles, say "I don't have that information."
+8. Keep responses professional, clear, and concise.
+```
+
+Format `formatted_profiles` as:
+```
+Profile 1:
+Name: Ahmed Khan
+Email: ahmed.khan@gmail.com
+Profile Link: https://linkedin.com/in/ahmed-khan
+Summary: ...
+Tags: sports, cricket, lahore
+Past Clients: PSL, Pepsi, ARY Sports
+Similarity Score: 0.82
+---
+```
+
+---
+
+## BACKEND ENDPOINTS (FastAPI)
+
+**POST /api/chat**
+- Body: `{ "message": string, "history": [{role, content}] }`
+- Returns: `{ "reply": string, "profiles": [...], "status": "ok" | "no_match" }`
+
+**GET /api/profiles** — list all profiles
+**POST /api/profiles** — create profile + generate embedding
+**PUT /api/profiles/{id}** — update profile + regenerate embedding
+**DELETE /api/profiles/{id}** — delete profile
+
+All routes must be async. Enable CORS for `http://localhost:3000`.
+
+---
+
+## FRONTEND (Next.js + Tailwind)
+
+### Page 1: `/` — Chat Interface
+
+- Full-page chat UI, message bubbles (user right, assistant left)
+- When the API returns profiles alongside a reply, render Profile Cards below the assistant message
+- Profile Card contains:
+  - Initials-based colored avatar circle (generate color from name hash)
+  - Name + tags as colored pill badges
+  - Truncated summary (max 2 lines, expand on click)
+  - "View Profile" button → opens `profile_link` in new tab
+  - ⭐ "Best Match" badge on the first/top-ranked profile
+- Input bar fixed at bottom with send button + Enter key support
+- Loading state: animated typing indicator (three bouncing dots)
+- Conversation history stored in React state (sent with every request)
+
+### Page 2: `/admin` — Admin Panel
+
+- Table of all profiles with columns: Name, Tags, Past Clients, Actions
+- "Add Profile" button → slide-in drawer/modal with form fields
+- Tags and Past Clients entered as comma-separated text, split into arrays on submit
+- Edit and Delete buttons per row
+- Confirmation dialog before delete
+- Success/error toast notifications
+
+### Shared:
+- No external UI libraries — Tailwind CSS only
+- Responsive layout (mobile-friendly)
+- Dark mode support using Tailwind's `dark:` classes
+
+---
+
+## ENVIRONMENT VARIABLES
+
+`.env.example`:
+```
+OPENAI_API_KEY=your_openai_key
+DATABASE_URL=postgresql+asyncpg://postgres:password@localhost:5432/pr_agency
+```
+
+---
+
+## PROJECT STRUCTURE
+
+```
+/
+├── backend/
+│   ├── main.py
+│   ├── database.py
+│   ├── models.py
+│   ├── schemas.py
+│   ├── routes/
+│   │   ├── chat.py
+│   │   └── profiles.py
+│   ├── services/
+│   │   ├── embedding.py       # OpenAI embedding call
+│   │   ├── intent.py          # Query understanding via GPT-4o
+│   │   └── rag.py             # Vector search + threshold + rerank + LLM
+│   ├── seed.py
+│   └── requirements.txt
+├── frontend/
+│   ├── app/
+│   │   ├── page.tsx
+│   │   ├── admin/page.tsx
+│   │   └── layout.tsx
+│   ├── components/
+│   │   ├── ChatBubble.tsx
+│   │   ├── ProfileCard.tsx
+│   │   ├── ChatInput.tsx
+│   │   ├── TypingIndicator.tsx
+│   │   └── AdminTable.tsx
+│   ├── lib/
+│   │   └── api.ts
+│   └── package.json
+├── docker-compose.yml
+└── README.md
+```
+
+---
+
+## DOCKER COMPOSE
+
+```yaml
+version: "3.8"
+services:
+  db:
+    image: pgvector/pgvector:pg15
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: pr_agency
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+volumes:
+  pgdata:
+```
+
+`init.sql`:
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+---
+
+## README
+
+Step-by-step setup:
+1. Clone repo and `cd` into it
+2. Copy `.env.example` → `.env` and fill in `OPENAI_API_KEY`
+3. `docker-compose up -d` (starts Postgres with pgvector)
+4. `cd backend && pip install -r requirements.txt`
+5. `python seed.py` (creates tables + inserts dummy profiles with embeddings)
+6. `uvicorn main:app --reload --port 8000`
+7. `cd ../frontend && npm install && npm run dev`
+8. Open `http://localhost:3000`
+
+---
+
+## STRICT CODE REQUIREMENTS
+
+- All backend routes must be fully async (use `asyncpg` driver)
+- Use `pgvector` Python library for the VECTOR column type
+- Every file must be complete — no placeholders like `# TODO` or `# add logic here`
+- Write clear inline comments explaining non-obvious logic
+- The `/api/chat` endpoint must always return `reply` (string) and `profiles` (array, can be empty)
+- seed.py must call the OpenAI API to generate real embeddings for each dummy profile (not random vectors)
+- similarity scores must be included in the formatted profiles passed to the LLM but NOT shown to the end user in the UI
+- Handle API errors gracefully — return meaningful error messages from FastAPI
+```
+
+---
+
+## What changed from version 1
+
+The three biggest upgrades are the **intent extraction layer** (turns a search box into something that understands context), the **similarity threshold + re-ranking** (stops the system from confidently returning irrelevant results), and the **"Why this matches" instruction** in the system prompt (makes the output feel like AI, not a database dump). Everything else — the ⭐ best match badge, the hallucination guardrails, the `no_match` status code — follows from those core ideas.
+
+Want me to also write the FYP-level documentation structure for this project, or help you plan the deployment on Railway/Render?
